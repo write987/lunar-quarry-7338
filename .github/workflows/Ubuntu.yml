@@ -1,0 +1,123 @@
+name: Ubuntu RDP (VPS tunnel)
+
+# বসের নির্দেশ (১৪ ডিসেম্বর ২০২৬): Windows RDP-র বদলে Ubuntu — কিন্তু
+# IP, ইউজার আর পাসওয়ার্ড ঠিক Windows-এর মতোই থাকবে।
+#   - Host: 23.95.243.81 (বসের LA VPS), পোর্ট 30405 — আগের মতোই
+#   - User: riyad — আগের মতোই
+#   - Password: সিক্রেট RDP_PASSWORD — আগের মতোই (মান কোডে কখনো নয়)
+# বস ঢোকেন ঠিক আগের মতোই:  mstsc /v:23.95.243.81:30405
+# ভেতরে এবার Windows নয়, Ubuntu (XFCE ডেস্কটপ, xrdp সার্ভার)।
+# বাড়তি সুবিধা: একই ইউজার/পাসওয়ার্ডে SSH টার্মিনালও পোর্ট 33891-এ খোলে —
+#   ssh riyad@23.95.243.81 -p 33891
+# সতর্কতা: পোর্ট 30405 একটাই, তাই Windows RDP আর Ubuntu একসঙ্গে চালানো যাবে না —
+# একটা বন্ধ করে তারপর আরেকটা তুলতে হবে।
+
+on:
+  workflow_dispatch:
+    inputs:
+      duration_minutes:
+        description: 'কত মিনিট Ubuntu চালু থাকবে (সর্বোচ্চ ৩৫০)'
+        required: false
+        default: '330'
+      tunnel_port:
+        description: 'LA VPS-এ RDP-র পোর্ট (Windows-এর মতোই 30405)'
+        required: false
+        default: '30405'
+      ssh_port:
+        description: 'LA VPS-এ SSH টার্মিনালের পোর্ট'
+        required: false
+        default: '33891'
+
+jobs:
+  ubuntu:
+    name: Ubuntu RDP
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+
+    steps:
+      - name: Install Ubuntu desktop (xrdp), SSH and user riyad
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq xfce4 xrdp xorgxrdp openssh-server dbus-x11
+          if ! id riyad >/dev/null 2>&1; then
+            sudo useradd -m -s /bin/bash riyad
+          fi
+          echo "riyad:${{ secrets.RDP_PASSWORD }}" | sudo chpasswd
+          sudo usermod -aG sudo riyad
+          echo 'riyad ALL=(ALL) NOPASSWD:ALL' | sudo tee /etc/sudoers.d/90-riyad >/dev/null
+          sudo chmod 440 /etc/sudoers.d/90-riyad
+          printf 'export XDG_CONFIG_HOME="$HOME/.config"\nexport XDG_CONFIG_DIRS=/etc/xdg\nexec dbus-launch --exit-with-session startxfce4\n' | sudo tee /home/riyad/.xsession >/dev/null
+          sudo chmod 755 /home/riyad/.xsession
+          sudo chown riyad:riyad /home/riyad/.xsession
+          sudo sed -i 's/^#\?PasswordAuthentication.*/PasswordAuthentication yes/' /etc/ssh/sshd_config
+          # শুধু প্রথম port= লাইন ([Globals]) বদলাও — বাকি সেশনের port=-1 অপরিবর্তিত থাকতে হবে,
+          # নাহলে sesman সেশন বানাতে পারে না ("error - no ip set")
+          sudo sed -i '0,/^port=/s/^port=.*/port=tcp:\/\/.:3389/' /etc/xrdp/xrdp.ini
+          sudo systemctl enable xrdp >/dev/null 2>&1 || true
+          sudo systemctl restart xrdp || sudo service xrdp restart || sudo /etc/init.d/xrdp start
+          sleep 3
+          sudo ss -tlnp | grep -E ':3389\b' || { echo 'xrdp উঠেনি (3389 পোর্টে কেউ শুনছে না)'; exit 1; }
+          sudo systemctl restart ssh || sudo service ssh restart || true
+          echo 'Ubuntu ডেস্কটপ (xrdp) আর SSH চালু, ইউজার riyad তৈরি'
+
+      - name: Open reverse tunnel to LA VPS
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p ~/.ssh
+          printf '%s\n' '${{ secrets.SSH_KEY }}' > ~/.ssh/rdpkey
+          chmod 600 ~/.ssh/rdpkey
+          port='${{ inputs.tunnel_port }}'
+          sshport='${{ inputs.ssh_port }}'
+          nohup ssh -i ~/.ssh/rdpkey \
+            -o StrictHostKeyChecking=no \
+            -o UserKnownHostsFile=/dev/null \
+            -o ServerAliveInterval=30 \
+            -o ServerAliveCountMax=3 \
+            -o ExitOnForwardFailure=yes \
+            -N \
+            -R "0.0.0.0:${port}:localhost:3389" \
+            -R "0.0.0.0:${sshport}:localhost:22" \
+            rdptunnel@23.95.243.81 > /tmp/tunnel.log 2>&1 &
+          echo "TUNNEL_PID=$!" >> "$GITHUB_ENV"
+          sleep 12
+          kill -0 "$!" 2>/dev/null || { cat /tmp/tunnel.log; echo 'টানেল বন্ধ হয়ে গেছে'; exit 1; }
+          echo "টানেল চলছে, VPS পোর্ট ${port} (RDP) ও ${sshport} (SSH)"
+
+      - name: Connection details
+        shell: bash
+        run: |
+          {
+            echo '### 🐧 Ubuntu RDP প্রস্তুত (Windows-এর মতোই IP/user/password)'
+            echo ''
+            echo '- **Host:** `23.95.243.81`'
+            echo '- **Port:** `${{ inputs.tunnel_port }}`'
+            echo '- **User:** `riyad`'
+            echo '- **Connect:** `mstsc /v:23.95.243.81:${{ inputs.tunnel_port }}`'
+            echo '- **SSH (বাড়তি):** `ssh riyad@23.95.243.81 -p ${{ inputs.ssh_port }}`'
+            echo '- **সময়:** ${{ inputs.duration_minutes }} মিনিট'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Keep alive
+        shell: bash
+        run: |
+          set -euo pipefail
+          min='${{ inputs.duration_minutes }}'
+          if [ "$min" -gt 350 ]; then min=350; fi
+          end=$(( $(date +%s) + min * 60 ))
+          while [ "$(date +%s)" -lt "$end" ]; do
+            if ! kill -0 "$TUNNEL_PID" 2>/dev/null; then
+              cat /tmp/tunnel.log || true
+              echo 'জানালা বন্ধ: SSH টানেল মরে গেছে'
+              exit 1
+            fi
+            if ! sudo ss -tln | grep -qE ':3389\b'; then
+              echo 'জানালা বন্ধ: xrdp ডেস্কটপ মরে গেছে'
+              exit 1
+            fi
+            left=$(( (end - $(date +%s)) / 60 ))
+            echo "Ubuntu চালু — বাকি ${left} মিনিট | 23.95.243.81:${{ inputs.tunnel_port }}"
+            sleep 300
+          done
