@@ -1,0 +1,93 @@
+name: Windows RDP (VPS tunnel)
+
+on:
+  workflow_dispatch:
+    inputs:
+      duration_minutes:
+        description: 'কত মিনিট RDP চালু থাকবে (সর্বোচ্চ ৩৪০)'
+        required: false
+        default: '330'
+      tunnel_port:
+        description: 'LA VPS-এ কোন পোর্টে খুলবে'
+        required: false
+        default: '30405'
+
+jobs:
+  rdp:
+    name: Windows RDP
+    runs-on: windows-latest
+    timeout-minutes: 360
+
+    steps:
+      - name: Enable Remote Desktop
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' -Name 'fDenyTSConnections' -Value 0
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' -Name 'UserAuthentication' -Value 1
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' -Name 'SecurityLayer' -Value 2
+          Enable-NetFirewallRule -DisplayGroup 'Remote Desktop'
+          $pw = ConvertTo-SecureString -AsPlainText '${{ secrets.RDP_PASSWORD }}' -Force
+          if (-not (Get-LocalUser -Name 'riyad' -ErrorAction SilentlyContinue)) {
+            New-LocalUser -Name 'riyad' -Password $pw -FullName 'Riyad' -PasswordNeverExpires
+          } else {
+            Set-LocalUser -Name 'riyad' -Password $pw
+          }
+          net localgroup 'Administrators' riyad /add 2>$null
+          net localgroup 'Remote Desktop Users' riyad /add 2>$null
+          Set-LocalUser -Name 'runneradmin' -Password $pw
+          net localgroup 'Remote Desktop Users' runneradmin /add 2>$null
+          Get-NetTCPConnection -LocalPort 3389 -State Listen | Select-Object -First 1
+          Write-Host 'RDP চালু হয়েছে'
+
+      - name: Open reverse tunnel to LA VPS
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $key = "$env:TEMP\rdpkey"
+          '${{ secrets.SSH_KEY }}' | Out-File -FilePath $key -Encoding ascii
+          icacls $key /inheritance:r /grant:r "$($env:USERNAME):(R)" | Out-Null
+
+          $port = '${{ inputs.tunnel_port }}'
+          $args = @(
+            '-i', $key,
+            '-o', 'StrictHostKeyChecking=no',
+            '-o', 'UserKnownHostsFile=NUL',
+            '-o', 'ServerAliveInterval=30',
+            '-o', 'ServerAliveCountMax=3',
+            '-o', 'ExitOnForwardFailure=yes',
+            '-N',
+            '-R', "0.0.0.0:$port`:localhost:3389",
+            'rdptunnel@23.95.243.81'
+          )
+          $p = Start-Process -FilePath 'ssh.exe' -ArgumentList $args -PassThru -WindowStyle Hidden
+          Start-Sleep -Seconds 12
+          if ($p.HasExited) { throw "SSH tunnel বন্ধ হয়ে গেছে (exit $($p.ExitCode))" }
+          "TUNNEL_PID=$($p.Id)" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          Write-Host "Tunnel চলছে (PID $($p.Id)), VPS পোর্ট $port"
+
+      - name: Connection details
+        shell: pwsh
+        run: |
+          @"
+          ### 🖥️ RDP প্রস্তুত (LA VPS IP দিয়ে)
+          - **Host:** ``23.95.243.81``
+          - **Port:** ``${{ inputs.tunnel_port }}``
+          - **User:** ``riyad`` (ব্যাকআপ: ``runneradmin``)
+          - **Connect:** ``mstsc /v:23.95.243.81:${{ inputs.tunnel_port }}``
+          - **সময়:** ${{ inputs.duration_minutes }} মিনিট
+          "@ >> $env:GITHUB_STEP_SUMMARY
+
+      - name: Keep alive
+        shell: pwsh
+        run: |
+          $min = [int]'${{ inputs.duration_minutes }}'
+          if ($min -gt 340) { $min = 340 }
+          $end = (Get-Date).AddMinutes($min)
+          while ((Get-Date) -lt $end) {
+            $alive = Get-Process -Id $env:TUNNEL_PID -ErrorAction SilentlyContinue
+            if (-not $alive) { throw 'জানালা বন্ধ: SSH tunnel মরে গেছে' }
+            $left = [int]($end - (Get-Date)).TotalMinutes
+            Write-Host "RDP চালু — বাকি $left মিনিট | 23.95.243.81:${{ inputs.tunnel_port }}"
+            Start-Sleep -Seconds 300
+          }
